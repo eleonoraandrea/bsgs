@@ -3,6 +3,8 @@ name = "bsgs"
 version = "0.1.0"
 edition = "2021"
 description = "Parallel BSGS discrete-log solver for prime fields and secp256k1 (Bitcoin) range ECDLP"
+license = "MIT"
+repository = "https://github.com/eleonoraandrea/bsgs"
 
 [dependencies]
 dashmap = "6.2.1"

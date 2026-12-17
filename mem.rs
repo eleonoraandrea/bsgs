@@ -94,6 +94,7 @@ mod platform {
         peak_pagefile_usage: usize,
     }
 
+    #[link(name = "kernel32")]
     extern "system" {
         fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
         fn GetCurrentProcess() -> *mut c_void;

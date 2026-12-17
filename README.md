@@ -1,5 +1,7 @@
 # BSGS — Discrete Logarithm Solver
 
+[![CI](https://github.com/eleonoraandrea/bsgs/actions/workflows/ci.yml/badge.svg)](https://github.com/eleonoraandrea/bsgs/actions/workflows/ci.yml)
+
 A small, dependency-light Rust toolkit for **Baby-Step Giant-Step (BSGS)** discrete
 logarithms. It ships two solvers and two tiny utilities:
 
@@ -61,6 +63,7 @@ The project is written in Rust (edition 2021) and only depends on `rayon` and
 ## Repository layout
 
 ```
+LICENSE                     MIT license
 Cargo.toml / Cargo.lock
 bsgs.rs         modular discrete-log solver (prime fields)
 ecbsgs.rs       secp256k1 range ECDLP solver + CLI
@@ -68,6 +71,7 @@ secp256k1.rs    self-contained secp256k1 implementation and tests
 fibonacci.rs    checked u128 Fibonacci demo
 rayoncheck.rs   rayon serial-vs-parallel micro-benchmark
 scripts/        shell demos, verifiers and benchmarks
+.github/        GitHub Actions CI (Linux, Windows, macOS)
 README.md
 .gitignore
 ```
@@ -395,6 +399,10 @@ VERIFY_THREADS="1 2 4" ./scripts/ecbsgs_verify.sh
     independently computed compressed key.
 - **Lint/format**: `cargo clippy --release --all-targets` produces 0 warnings;
   `cargo fmt --check` is clean.
+- **Continuous integration**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
+  builds and runs the unit tests on Linux, Windows and macOS; on Linux it also
+  runs formatting, clippy with warnings as errors, and all verification
+  scripts.
 
 Latest local results:
 
@@ -456,5 +464,4 @@ are explicitly authorized to test.
 
 ## License
 
-No license file has been added yet. If you want to reuse or redistribute this
-code, do it! if have better ideas share!.
+MIT — see [LICENSE](LICENSE).
