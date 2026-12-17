@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target/
+
+# Old ad-hoc binaries kept in the working tree (not part of the repository)
+/bsgs
+/bsgs-serial
+/fibonacci
+/fibonacci-serial
+
+# Editors / OS
+*.swp
+.DS_Store
