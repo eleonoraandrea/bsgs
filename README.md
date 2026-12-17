@@ -44,7 +44,9 @@ The project is written in Rust (edition 2021) and only depends on `rayon` and
   key parsing, and public key derivation. No external cryptography crates.
 - **Memory-conscious**: 32-bit baby-step indices, bounded temporary buffers
   (`SUB_BATCH = 32768`), and an automatic memory guard derived from the
-  available RAM (`/proc/meminfo`).
+  available RAM (Linux `/proc/meminfo`, Windows `GlobalMemoryStatusEx`). On
+  platforms where available RAM cannot be read, the guard says so on stderr and
+  falls back to a conservative limit instead of assuming memory is plentiful.
 - **Real-time progress statistics** on stderr: phase, percentage, points done,
   instantaneous and average speed, ETA, and resident memory.
 - **Flexible numeric input**: decimal, `0x`-prefixed hex, or bare hex (with a
@@ -135,7 +137,11 @@ Exit codes: `1` wrong usage; `2` invalid argument or non-prime modulus.
   `n < 3.317 × 10^24`, preceded by division by those small primes.
 - Complexity: `O(sqrt(p))` time and memory.
 - Modular multiplication uses `u128` checked arithmetic, safe for moduli up to
-  roughly `2^64`.
+  roughly `2^64`. Moduli above `2^64 - 1` are rejected at input validation,
+  before any modular arithmetic runs.
+- The baby-step table is sized before allocation and refused if it would not
+  fit in the memory budget, since an oversized `DashMap` allocation aborts the
+  process instead of panicking. Override with `BSGS_MAX_M`.
 
 ---
 
@@ -209,7 +215,7 @@ Examples:
 | Variable | Meaning |
 |----------|---------|
 | `RAYON_NUM_THREADS` | Number of worker threads (default: all available cores). |
-| `ECBSGS_MAX_M` | Hard limit on `m = ceil(sqrt(N))`. If unset, the limit is derived automatically from `MemAvailable` in `/proc/meminfo` (max 80% of available RAM); fallback `100 000 000` if unavailable. |
+| `ECBSGS_MAX_M` | Hard limit on `m = ceil(sqrt(N))`. If unset, the limit is derived automatically from the available RAM (max 80%); if that cannot be read, a conservative fallback of `6 316 128` entries (~512 MB of table) applies and a warning is printed. |
 | `ECBSGS_STATS_MS` | Progress update interval in milliseconds (default `1000`; `0` disables statistics). |
 
 ### Range-BSGS algorithm

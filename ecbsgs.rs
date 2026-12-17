@@ -14,6 +14,8 @@
 //! NON adatto a chiavi reali fuori da un intervallo piccolo (o da challenge
 //! pubblici come il Bitcoin puzzle): usare solo su chiavi proprie o challenge.
 
+#[path = "mem.rs"]
+mod mem;
 mod secp256k1;
 
 use dashmap::DashMap;
@@ -25,7 +27,7 @@ use secp256k1::{
 use std::cmp::Ordering;
 use std::env;
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -67,38 +69,82 @@ fn ceil_sqrt(n: u128) -> u128 {
 const BYTES_PER_ENTRY: u128 = 85;
 /// Overhead fisso stimato (thread/buffer), in MB.
 const FIXED_OVERHEAD_MB: u128 = 150;
-/// Limite di fallback se `ECBSGS_MAX_M` non è impostato e `/proc/meminfo`
-/// non è leggibile.
-const FALLBACK_MAX_M: u128 = 100_000_000;
+/// Budget di memoria per la tabella baby-step quando la RAM disponibile non è
+/// rilevabile, in MB. Volutamente piccolo: è l'unico caso in cui il guard
+/// decide senza sapere nulla della macchina, quindi deve stare su qualunque
+/// PC o container, non solo su quelli grandi.
+const FALLBACK_TABLE_MB: u128 = 512;
+/// Limite di fallback su `m` quando `ECBSGS_MAX_M` non è impostato e il
+/// sistema operativo non sa dire quanta RAM è disponibile.
+///
+/// Giustificazione aritmetica: 512 MB / 85 byte per entry = 6_316_128 entry,
+/// cioè ~512 MB di tabella più i 150 MB di overhead fisso, ~662 MB in tutto.
+/// (Il vecchio valore era 100_000_000, cioè 8,5 GB di sola tabella autorizzati
+/// alla cieca: su un PC da 8 GB il guard passava e l'allocazione della DashMap
+/// mandava la macchina in OOM o in swap.)
+const FALLBACK_MAX_M: u128 = FALLBACK_TABLE_MB * 1024 * 1024 / BYTES_PER_ENTRY;
 
 fn env_max_m() -> Option<u128> {
     env::var("ECBSGS_MAX_M").ok().and_then(|s| s.parse().ok())
 }
 
-/// RAM disponibile in MB (da `/proc/meminfo`, campo `MemAvailable`).
-fn mem_available_mb() -> Option<u128> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in s.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u128 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
-        }
+/// Decide il limite su `m` da override di ambiente e RAM disponibile.
+///
+/// Pura (niente env, niente syscall), così i test coprono i tre casi —
+/// override, RAM rilevata, RAM ignota — senza dipendere dalla memoria della
+/// macchina su cui girano.
+///
+/// - `env_override` (`ECBSGS_MAX_M`) vince sempre: l'utente sa cosa fa.
+/// - `Some(avail_mb)`: 80% della RAM disponibile, meno l'overhead fisso,
+///   diviso per `BYTES_PER_ENTRY`, con cap a `u32::MAX` (l'indice j è u32).
+/// - `None`: piattaforma che non sa dire la RAM, quindi fallback conservativo.
+fn decide_max_m(env_override: Option<u128>, avail_mb: Option<u128>) -> u128 {
+    if let Some(m) = env_override {
+        return m;
     }
-    None
+    match avail_mb {
+        Some(avail_mb) => {
+            mem::max_entries(avail_mb, BYTES_PER_ENTRY, FIXED_OVERHEAD_MB).min(u32::MAX as u128)
+        }
+        None => FALLBACK_MAX_M,
+    }
+}
+
+/// Vero se il limite su `m` sta per essere deciso alla cieca, cioè senza
+/// override esplicito e senza sapere quanta RAM c'è. Pura, come `decide_max_m`.
+fn should_warn_blind_guard(env_override: Option<u128>, avail_mb: Option<u128>) -> bool {
+    env_override.is_none() && avail_mb.is_none()
+}
+
+/// Avvisa che il guard di memoria è cieco. Ritorna `true` solo la prima volta:
+/// l'avviso non deve ripetersi (`effective_max_m` o le statistiche potrebbero
+/// chiamarlo più volte).
+fn warn_mem_undetectable() -> bool {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, AtomicOrdering::Relaxed) {
+        return false;
+    }
+    eprintln!(
+        "attenzione: la RAM disponibile non è rilevabile su questa piattaforma, \
+         quindi il guard di memoria non sa quanto spazio ci sia davvero."
+    );
+    eprintln!(
+        "           limite di fallback conservativo: m = {FALLBACK_MAX_M} (~{} di tabella). \
+         Imposta ECBSGS_MAX_M esplicitamente se sai quanta RAM hai.",
+        human_bytes(FALLBACK_MAX_M * BYTES_PER_ENTRY)
+    );
+    true
 }
 
 /// Limite su `m`: `ECBSGS_MAX_M` se impostato, altrimenti derivato dalla RAM
-/// disponibile (max 80%), altrimenti fallback.
+/// disponibile (max 80%), altrimenti fallback conservativo con avviso.
 fn effective_max_m() -> u128 {
-    if let Some(m) = env_max_m() {
-        return m;
+    let env_override = env_max_m();
+    let avail_mb = mem::available_mb();
+    if should_warn_blind_guard(env_override, avail_mb) {
+        warn_mem_undetectable();
     }
-    if let Some(avail_mb) = mem_available_mb() {
-        let usable_mb = avail_mb * 80 / 100;
-        let max_m = usable_mb.saturating_sub(FIXED_OVERHEAD_MB) * (1024 * 1024) / BYTES_PER_ENTRY;
-        return max_m.min(u32::MAX as u128);
-    }
-    FALLBACK_MAX_M
+    decide_max_m(env_override, avail_mb)
 }
 
 /// Dimensione dei sotto-blocchi per la conversione batch in affine: limita la
@@ -267,18 +313,6 @@ fn human_rate(rate: f64) -> String {
     }
 }
 
-/// RAM residente corrente del processo in MB (da `/proc/self/status`).
-fn rss_mb() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in s.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
-        }
-    }
-    None
-}
-
 fn usage(prog: &str) {
     eprintln!("uso:");
     eprintln!("  {prog} --derive <privkey>       deriva la pubkey da una chiave privata");
@@ -290,7 +324,8 @@ fn usage(prog: &str) {
     eprintln!("  --hex / --dec: forza la base per i numeri senza prefisso 0x");
     eprintln!("  Esempio: {prog} 0279be...1798 1 1000          -> x = 1");
     eprintln!("  Esempio: {prog} <pubkey> 8000000000 ffffffffff -> range hex [2^39, 2^40-1]");
-    eprintln!("  Env: RAYON_NUM_THREADS, ECBSGS_MAX_M (default: auto da RAM disponibile),");
+    eprintln!("  Env: RAYON_NUM_THREADS, ECBSGS_MAX_M (default: auto da RAM disponibile;");
+    eprintln!("       se la RAM non è rilevabile vale un fallback conservativo, con avviso),");
     eprintln!("       ECBSGS_STATS_MS (default 1000; 0 = statistiche disattivate)");
     eprintln!("  Statistiche in tempo reale su stderr: fase, %, punti, velocità, ETA, RAM");
 }
@@ -380,7 +415,9 @@ fn solve_ecdlp(q: Affine, l: U256, u: U256, range: u128, m: u128) -> Result<Opti
                         } else {
                             100.0
                         };
-                        let rss = rss_mb()
+                        // RSS ignoto (piattaforma senza rilevamento): il campo
+                        // sparisce invece di mostrare uno zero inventato.
+                        let rss = mem::rss_mb()
                             .map(|mb| format!(" | RSS {}", human_bytes(mb as u128 * 1024 * 1024)))
                             .unwrap_or_default();
                         eprintln!(
@@ -533,7 +570,7 @@ fn solve_ecdlp(q: Affine, l: U256, u: U256, range: u128, m: u128) -> Result<Opti
         } else {
             0.0
         };
-        let rss = rss_mb()
+        let rss = mem::rss_mb()
             .map(|mb| format!(", RSS {}", human_bytes(mb as u128 * 1024 * 1024)))
             .unwrap_or_default();
         eprintln!(
@@ -679,7 +716,7 @@ fn main() {
         range.to_decimal(),
         m
     );
-    match mem_available_mb() {
+    match mem::available_mb() {
         Some(avail_mb) => println!(
             "# stima: memoria ~{}, tempo ~{} ({} thread), RAM libera ~{}, limite m = {}",
             human_bytes(mem_bytes),
@@ -688,18 +725,26 @@ fn main() {
             human_bytes(avail_mb * 1024 * 1024),
             limit
         ),
+        // RAM non rilevabile: dirlo, invece di omettere il campo e lasciar
+        // credere che il limite derivi da una misura.
         None => println!(
-            "# stima: memoria ~{}, tempo ~{} ({} thread), limite m = {}",
+            "# stima: memoria ~{}, tempo ~{} ({} thread), RAM libera non rilevabile, limite m = {}{}",
             human_bytes(mem_bytes),
             human_duration(est_secs),
             threads,
-            limit
+            limit,
+            if env_max_m().is_some() {
+                " (ECBSGS_MAX_M)"
+            } else {
+                " (fallback conservativo)"
+            }
         ),
     }
     if m > limit {
         die(
             &format!(
-                "m = {m} supera il limite {limit} (auto da RAM disponibile o ECBSGS_MAX_M): \
+                "m = {m} supera il limite {limit} (auto da RAM disponibile, fallback \
+                 conservativo se non rilevabile, oppure ECBSGS_MAX_M): \
                  servono ~{} di RAM (BSGS richiede O(sqrt(N)) memoria)",
                 human_bytes(mem_bytes)
             ),
@@ -856,6 +901,90 @@ mod tests {
             ceil_sqrt_u256(&h("8000000000000000000000000000000000000000")),
             Some(854_839_645_001_009_215_068_542)
         );
+    }
+
+    #[test]
+    fn fallback_senza_rilevamento_non_autorizza_gigabyte() {
+        // Bug storico: senza `/proc/meminfo` (Windows, macOS) il guard
+        // ripiegava su 100M entry, cioè 8,5 GB di tabella autorizzati senza
+        // sapere nulla della macchina. Il fallback deve stare sotto 1 GB.
+        let cap = decide_max_m(None, None);
+        let bytes = cap * BYTES_PER_ENTRY;
+        assert!(
+            bytes <= 1024 * 1024 * 1024,
+            "senza rilevamento autorizza {} ({cap} entry)",
+            human_bytes(bytes)
+        );
+    }
+
+    #[test]
+    fn ram_rilevata_limita_m() {
+        // Caso concreto del bug: 8 GB liberi non devono permettere
+        // m = 94_900_000 (~8 GB di sola tabella).
+        let cap = decide_max_m(None, Some(8192));
+        assert!(cap < 94_900_000, "con 8192 MB il limite risulta {cap}");
+        assert!(
+            cap * BYTES_PER_ENTRY <= 8192 * 1024 * 1024,
+            "il limite supera la RAM dichiarata"
+        );
+    }
+
+    #[test]
+    fn env_override_vince_sempre() {
+        // `ECBSGS_MAX_M` ha la precedenza, sia con RAM nota sia senza.
+        assert_eq!(decide_max_m(Some(42), Some(8192)), 42);
+        assert_eq!(decide_max_m(Some(42), None), 42);
+        assert_eq!(decide_max_m(Some(0), Some(8192)), 0);
+    }
+
+    #[test]
+    fn ram_rilevata_resta_identica_al_calcolo_storico() {
+        // Contratto invariato (quello che un utente Linux vedeva prima):
+        // 80% della RAM disponibile, meno l'overhead fisso, diviso per
+        // BYTES_PER_ENTRY, con cap finale a u32::MAX.
+        for avail_mb in [0u128, 100, 187, 512, 2048, 8192, 65536, 1_048_576] {
+            let expected = ((avail_mb * 80 / 100).saturating_sub(FIXED_OVERHEAD_MB)
+                * (1024 * 1024)
+                / BYTES_PER_ENTRY)
+                .min(u32::MAX as u128);
+            assert_eq!(
+                decide_max_m(None, Some(avail_mb)),
+                expected,
+                "avail = {avail_mb} MB"
+            );
+        }
+    }
+
+    #[test]
+    fn avvisa_solo_a_guard_cieco() {
+        // Avviso solo quando il limite è davvero deciso alla cieca.
+        assert!(should_warn_blind_guard(None, None));
+        // RAM rilevata: il limite viene da una misura, niente avviso.
+        assert!(!should_warn_blind_guard(None, Some(8192)));
+        // ECBSGS_MAX_M impostato: è una scelta esplicita dell'utente.
+        assert!(!should_warn_blind_guard(Some(1_000), None));
+        assert!(!should_warn_blind_guard(Some(1_000), Some(8192)));
+    }
+
+    #[test]
+    fn avviso_guard_cieco_una_volta_sola() {
+        // L'avviso non deve ripetersi a ogni tick delle statistiche.
+        assert!(
+            warn_mem_undetectable(),
+            "il primo avviso deve essere emesso"
+        );
+        assert!(
+            !warn_mem_undetectable(),
+            "il secondo avviso non deve essere emesso"
+        );
+        assert!(!warn_mem_undetectable());
+    }
+
+    #[test]
+    fn cap_u32_con_molta_ram() {
+        // 1 TB disponibile: il limite resta tappato a u32::MAX, perché
+        // l'indice j nella tabella è un u32.
+        assert_eq!(decide_max_m(None, Some(1_048_576)), u32::MAX as u128);
     }
 
     #[test]
